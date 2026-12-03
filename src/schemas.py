@@ -71,6 +71,7 @@ class FeatureDriftResult(BaseModel):
     ks_pvalue: float | None = Field(default=None, ge=0.0, le=1.0)
     chi2_statistic: float | None = Field(default=None, ge=0.0)
     chi2_pvalue: float | None = Field(default=None, ge=0.0, le=1.0)
+    effect_size: float | None = Field(default=None, ge=0.0)
     severity: SeverityLevel
 
 
@@ -87,7 +88,7 @@ class DataQualityResult(BaseModel):
 
 
 class PerformanceMetrics(BaseModel):
-    """Classification metrics evaluated on a labeled batch or split."""
+    """Classification and calibration metrics evaluated on a labeled batch or split."""
 
     model_config = _STRICT_CONFIG
 
@@ -95,6 +96,7 @@ class PerformanceMetrics(BaseModel):
     precision: float = Field(ge=0.0, le=1.0)
     recall: float = Field(ge=0.0, le=1.0)
     f1: float = Field(ge=0.0, le=1.0)
+    brier_score: float = Field(ge=0.0, le=1.0)
     positive_rate: float = Field(ge=0.0, le=1.0)
     prediction_rate: float = Field(ge=0.0, le=1.0)
 
@@ -121,6 +123,7 @@ class BatchMonitoringReport(BaseModel):
     batch_id: str = Field(min_length=1)
     overall_severity: SeverityLevel
     max_psi: float = Field(ge=0.0)
+    prediction_psi: float = Field(ge=0.0)
     drifted_feature_count: int = Field(ge=0)
     feature_drift: list[FeatureDriftResult]
     data_quality: DataQualityResult

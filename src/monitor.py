@@ -25,7 +25,7 @@ from src.data_generator import (  # noqa: E402
     NUMERIC_FEATURES,
     TARGET_COLUMN,
 )
-from src.drift import evaluate_batch_drift, evaluate_data_quality  # noqa: E402
+from src.drift import compute_psi, evaluate_batch_drift, evaluate_data_quality  # noqa: E402
 from src.guardrails import (  # noqa: E402
     resolve_safe_path,
     validate_dataframe_bounds,
@@ -51,29 +51,33 @@ def _worst_severity(levels: list[SeverityLevel]) -> SeverityLevel:
 
 
 def generate_trend_plot(report: MonitoringRunReport, output_path: Path) -> None:
-    """Render PSI and classification metric trends across production batches."""
+    """Render feature/score PSI and classification/calibration trends across batches."""
     batch_ids = [b.batch_id for b in report.batches]
     max_psis = [b.max_psi for b in report.batches]
+    pred_psis = [b.prediction_psi for b in report.batches]
     aucs = [b.performance.auc_roc for b in report.batches]
     f1s = [b.performance.f1 for b in report.batches]
+    briers = [b.performance.brier_score for b in report.batches]
 
     fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(10, 7), sharex=True)
 
-    ax1.plot(batch_ids, max_psis, marker="o", linewidth=2, color="#1f77b4", label="Max PSI")
+    ax1.plot(batch_ids, max_psis, marker="o", linewidth=2, color="#1f77b4", label="Max Feature PSI")
+    ax1.plot(batch_ids, pred_psis, marker="^", linewidth=2, color="#17becf", label="Prediction Score PSI")
     ax1.axhline(report.thresholds.psi_warning, color="#ff7f0e", linestyle="--", label="PSI Warning")
     ax1.axhline(report.thresholds.psi_critical, color="#d62728", linestyle="--", label="PSI Critical")
-    ax1.set_ylabel("Max Feature PSI")
-    ax1.set_title("Production Feature Drift & Model Performance Trends")
+    ax1.set_ylabel("PSI")
+    ax1.set_title("Production Drift, Calibration, and Model Performance Trends")
     ax1.legend(loc="upper left")
     ax1.grid(alpha=0.3)
 
     auc_floor = report.baseline_metrics.auc_roc - report.thresholds.auc_drop_critical
-    y_min = max(0.0, min(aucs + f1s + [auc_floor], default=0.0) - 0.05)
+    y_min = max(0.0, min(aucs + f1s + briers + [auc_floor], default=0.0) - 0.05)
 
     ax2.plot(batch_ids, aucs, marker="o", linewidth=2, color="#2ca02c", label="AUC-ROC")
     ax2.plot(batch_ids, f1s, marker="s", linewidth=2, color="#9467bd", label="F1")
+    ax2.plot(batch_ids, briers, marker="d", linewidth=1.8, color="#8c564b", label="Brier Score (lower=better)")
     ax2.axhline(auc_floor, color="#d62728", linestyle="--", label="Critical AUC Floor")
-    ax2.set_ylabel("Score")
+    ax2.set_ylabel("Metric Value")
     ax2.set_xlabel("Production Batch")
     ax2.set_ylim(y_min, 1.0)
     ax2.legend(loc="lower left")
@@ -122,6 +126,8 @@ def run_monitoring(
         raise ValueError("baseline_metrics.json missing required 'holdout' metrics.")
     baseline_metrics = PerformanceMetrics(**baseline_payload["holdout"])
 
+    ref_probs = model.predict_proba(ref_df[feature_cols])[:, 1]
+
     batch_reports: list[BatchMonitoringReport] = []
     for batch_id, batch_df in prod_df.groupby("batch_id", sort=True):
         if batch_df[TARGET_COLUMN].isna().any():
@@ -135,6 +141,7 @@ def run_monitoring(
         )
         quality_result = evaluate_data_quality(batch_df, NUMERIC_BOUNDS, active_thresholds)
         y_prob = model.predict_proba(batch_df[feature_cols])[:, 1]
+        pred_psi = round(compute_psi(ref_probs, y_prob), 6)
         perf_metrics = compute_classification_metrics(
             batch_df[TARGET_COLUMN].to_numpy(dtype=int),
             y_prob,
@@ -159,6 +166,7 @@ def run_monitoring(
                 batch_id=str(batch_id),
                 overall_severity=_worst_severity(severities),
                 max_psi=round(max_psi, 6),
+                prediction_psi=pred_psi,
                 drifted_feature_count=drifted_count,
                 feature_drift=drift_results,
                 data_quality=quality_result,
@@ -200,7 +208,8 @@ def main(argv: list[str] | None = None) -> None:
     for batch in report.batches:
         print(
             f"[{batch.batch_id}] severity={batch.overall_severity} "
-            f"max_psi={batch.max_psi:.3f} auc={batch.performance.auc_roc:.4f} "
+            f"max_psi={batch.max_psi:.3f} pred_psi={batch.prediction_psi:.3f} "
+            f"auc={batch.performance.auc_roc:.4f} brier={batch.performance.brier_score:.4f} "
             f"missing={batch.data_quality.missing_rate:.3f} alerts={len(batch.alerts)}"
         )
 

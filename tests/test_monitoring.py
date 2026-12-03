@@ -17,6 +17,7 @@ from src.drift import (
     compute_categorical_drift,
     compute_ks_test,
     compute_psi,
+    compute_standardized_wasserstein,
     evaluate_batch_drift,
     evaluate_data_quality,
 )
@@ -136,7 +137,7 @@ def test_guardrails_path_bounds_and_sha(tmp_path: Path) -> None:
         validate_dataframe_bounds(pd.DataFrame({"a": [1]}), required_columns=["b"])
 
 
-def test_psi_ks_and_categorical_drift() -> None:
+def test_psi_ks_wasserstein_and_categorical_drift() -> None:
     rng = np.random.default_rng(7)
     ref = rng.normal(0.0, 1.0, size=3_000)
     same = rng.normal(0.0, 1.0, size=3_000)
@@ -145,6 +146,9 @@ def test_psi_ks_and_categorical_drift() -> None:
     assert compute_psi(ref, same) < 0.05
     assert compute_psi(ref, shifted) > 0.50
     assert compute_psi(np.ones(100), np.ones(100)) == 0.0
+    assert compute_standardized_wasserstein(ref, same) < 0.10
+    assert compute_standardized_wasserstein(ref, shifted) > 1.5
+    assert compute_standardized_wasserstein(np.ones(20), np.ones(20)) == 0.0
 
     with pytest.raises(ValueError, match="bins"):
         compute_psi(ref, same, bins=0)
@@ -152,6 +156,8 @@ def test_psi_ks_and_categorical_drift() -> None:
         compute_psi(np.array([np.nan, np.inf]), same)
     with pytest.raises(ValueError, match="finite"):
         compute_ks_test(np.array([np.nan]), same)
+    with pytest.raises(ValueError, match="finite"):
+        compute_standardized_wasserstein(np.array([np.nan]), same)
 
     ks_stat_same, ks_p_same = compute_ks_test(ref, same)
     ks_stat_shift, ks_p_shift = compute_ks_test(ref, shifted)
@@ -161,13 +167,14 @@ def test_psi_ks_and_categorical_drift() -> None:
 
     ref_cat = pd.Series(["a"] * 700 + ["b"] * 300)
     cur_cat = pd.Series(["a"] * 200 + ["b"] * 800)
-    cat_psi, _, chi2_p = compute_categorical_drift(ref_cat, cur_cat)
+    cat_psi, _, chi2_p, cramers_v = compute_categorical_drift(ref_cat, cur_cat)
     assert cat_psi > 0.20
     assert chi2_p < 1e-6
+    assert 0.40 < cramers_v <= 1.0
 
     single_cat = pd.Series(["only"] * 50)
-    s_psi, s_stat, s_p = compute_categorical_drift(single_cat, single_cat)
-    assert s_psi == 0.0 and s_stat == 0.0 and s_p == 1.0
+    s_psi, s_stat, s_p, s_v = compute_categorical_drift(single_cat, single_cat)
+    assert s_psi == 0.0 and s_stat == 0.0 and s_p == 1.0 and s_v == 0.0
 
     with pytest.raises(ValueError, match="non-null"):
         compute_categorical_drift(pd.Series([None, None]), cur_cat)
@@ -201,6 +208,7 @@ def test_data_quality_performance_and_alerts() -> None:
     )
     assert perf.auc_roc == 1.0
     assert perf.f1 == 1.0
+    assert perf.brier_score < 0.05
 
     single_class_perf = compute_classification_metrics(
         np.array([0, 0, 0, 0]),
@@ -226,9 +234,8 @@ def test_data_quality_performance_and_alerts() -> None:
         CATEGORICAL_FEATURES,
         thresholds,
     )
-    assert all(d.severity == "OK" for d in drift)
+    assert all(d.severity == "OK" and d.effect_size is not None for d in drift)
 
-    # Verify WARNING vs CRITICAL tiers for PSI, missingness, OOR, and AUC drop.
     synth_drift = [
         FeatureDriftResult(
             feature="income",
@@ -236,6 +243,7 @@ def test_data_quality_performance_and_alerts() -> None:
             psi=0.15,
             ks_statistic=0.04,
             ks_pvalue=0.20,
+            effect_size=0.18,
             severity="WARNING",
         ),
         FeatureDriftResult(
@@ -244,6 +252,7 @@ def test_data_quality_performance_and_alerts() -> None:
             psi=0.25,
             ks_statistic=0.20,
             ks_pvalue=0.001,
+            effect_size=0.45,
             severity="CRITICAL",
         ),
     ]
@@ -255,14 +264,20 @@ def test_data_quality_performance_and_alerts() -> None:
         severity="WARNING",
     )
     warn_perf = PerformanceMetrics(
-        auc_roc=0.76, precision=0.6, recall=0.5, f1=0.55, positive_rate=0.3, prediction_rate=0.25
+        auc_roc=0.76,
+        precision=0.6,
+        recall=0.5,
+        f1=0.55,
+        brier_score=0.19,
+        positive_rate=0.3,
+        prediction_rate=0.25,
     )
     alerts = evaluate_alerts(
         batch_id="tier-check",
         drift_results=synth_drift,
         quality_result=warn_quality,
         perf_metrics=warn_perf,
-        baseline_auc=0.80,  # 0.04 drop -> WARNING
+        baseline_auc=0.80,
         thresholds=thresholds,
         locale="id",
     )
@@ -281,6 +296,7 @@ def test_end_to_end_training_monitoring_and_dashboard(tmp_path: Path, monkeypatc
 
     summary = run_training(project_root=tmp_path, reference_rows=1_200, seed=42)
     assert summary["holdout"]["auc_roc"] > 0.70
+    assert "brier_score" in summary["holdout"]
     assert (tmp_path / "models" / "baseline_model.sha256").is_file()
 
     report = run_monitoring(project_root=tmp_path, locale="en", save_outputs=True)
@@ -288,6 +304,8 @@ def test_end_to_end_training_monitoring_and_dashboard(tmp_path: Path, monkeypatc
     assert (tmp_path / "reports" / "monitoring_report.json").is_file()
     assert (tmp_path / "reports" / "drift_performance_trends.png").is_file()
     assert report.batches[-1].max_psi > report.batches[0].max_psi
+    assert report.batches[-1].prediction_psi > report.batches[0].prediction_psi
+    assert report.batches[-1].performance.brier_score > report.batches[0].performance.brier_score
     assert report.batches[-1].overall_severity == "CRITICAL"
 
     monkeypatch.setattr(dashboard_app, "PROJECT_ROOT", tmp_path)
@@ -295,13 +313,15 @@ def test_end_to_end_training_monitoring_and_dashboard(tmp_path: Path, monkeypatc
     assert loaded.locale == "en"
     assert len(loaded.batches) == 6
 
-    # Corrupt cached JSON triggers clean in-memory recomputation without overwriting.
     (tmp_path / "reports" / "monitoring_report.json").write_text("{corrupt", encoding="utf-8")
     recomputed = dashboard_app.load_report(AlertThresholds(), "id")
     assert recomputed.locale == "id"
     assert recomputed.batches[-1].overall_severity == "CRITICAL"
 
-    # CLI entrypoint check.
+    drift_table = dashboard_app.build_feature_drift_table(recomputed.batches[-1])
+    assert list(drift_table.columns) == ["Feature", "Type", "PSI", "Effect Size", "p-value", "Severity"]
+    assert len(drift_table) == 8
+
     monkeypatch.setattr("src.monitor.PROJECT_ROOT", tmp_path)
     monitor_main(["--locale", "en"])
     assert json.loads((tmp_path / "reports" / "monitoring_report.json").read_text(encoding="utf-8"))["locale"] == "en"
